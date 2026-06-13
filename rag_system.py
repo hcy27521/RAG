@@ -21,7 +21,7 @@ client = OpenAI(api_key=DEEPSEEK_API_KEY, base_url="https://api.deepseek.com/v1"
 # 加载增强版 embedding 模型
 print("加载 embedding 模型...")
 # 可选：'BAAI/bge-large-en-v1.5' (英文优化) 或 'paraphrase-multilingual-MiniLM-L12-v2' (多语言)
-embedding_model = SentenceTransformer('BAAI/bge-large-en-v1.5')
+embedding_model = SentenceTransformer('all-MiniLM-L6-v2')
 print("模型加载完成")
 
 # ========== 1. PDF 文本提取 ==========
@@ -56,41 +56,57 @@ def extract_text_from_pdf(pdf_path: str) -> str:
     
     return text
 
-def semantic_chunking(text: str, model, max_chunk_chars: int = 1000, threshold: float = 0.65) -> List[str]:
-    """语义感知分块"""
-    if len(text) < 200:
-        return [text]
+def fixed_chunking(text: str, chunk_size: int = 1500, overlap: int = 300) -> List[str]:
+    """
+    基于段落聚合的分块，保证每个块包含完整段落
+    chunk_size: 目标字符数
+    overlap: 块之间的重叠字符数
+    """
+    # 按两个以上换行符分割段落
+    paragraphs = re.split(r'\n\s*\n', text)
+    # 过滤太短的段落（如页码、单行标题、图表标记）
+    paragraphs = [p.strip() for p in paragraphs if len(p.strip()) > 80]
     
-    # 1. 分句
-    sentences = re.split(r'[.!?;:\n]\s+', text)
-    sentences = [s.strip() for s in sentences if len(s.strip()) > 30]
+    # 如果没有有效段落，则按字符直接切分（回退方案）
+    if not paragraphs:
+        return [text[i:i+chunk_size] for i in range(0, len(text), chunk_size)]
     
-    if len(sentences) <= 1:
-        return [text]
-    
-    # 2. 批量计算 embedding
-    sent_embs = model.encode(sentences)
-    
-    # 3. 语义分块
     chunks = []
-    current_chunk = [sentences[0]]
-    current_chars = len(sentences[0])
+    current_chunk = []
+    current_len = 0
     
-    for i in range(1, len(sentences)):
-        chunk_emb = np.mean([sent_embs[j] for j in range(len(current_chunk))], axis=0)
-        sent_emb = sent_embs[i]
-        sim = cosine_similarity([chunk_emb], [sent_emb])[0][0]
-        
-        if sim < threshold or current_chars + len(sentences[i]) > max_chunk_chars:
-            chunks.append(' '.join(current_chunk))
-            current_chunk = [sentences[i]]
-            current_chars = len(sentences[i])
+    for para in paragraphs:
+        para_len = len(para)
+        if current_len + para_len <= chunk_size:
+            current_chunk.append(para)
+            current_len += para_len
         else:
-            current_chunk.append(sentences[i])
-            current_chars += len(sentences[i])
+            # 保存当前块
+            if current_chunk:
+                chunks.append("\n\n".join(current_chunk))
+            # 重叠部分：取上一块末尾若干段落，总长度不超过 overlap
+            overlap_paras = []
+            overlap_len = 0
+            for p in reversed(current_chunk):
+                if overlap_len + len(p) <= overlap:
+                    overlap_paras.insert(0, p)
+                    overlap_len += len(p)
+                else:
+                    break
+            current_chunk = overlap_paras + [para]
+            current_len = overlap_len + para_len
     
     if current_chunk:
-        chunks.append(' '.join(current_chunk))
+        chunks.append("\n\n".join(current_chunk))
+    
+    # 如果仍然只有一个块且太大，则强制按字符切分（避免无限递归）
+    if len(chunks) == 1 and len(chunks[0]) > chunk_size * 1.5:
+        long_text = chunks[0]
+        forced_chunks = []
+        step = chunk_size - overlap
+        for i in range(0, len(long_text), step):
+            forced_chunks.append(long_text[i:i+chunk_size])
+        return forced_chunks
     
     return chunks
 
@@ -106,8 +122,7 @@ def load_and_chunk_papers(papers_dir: str) -> Tuple[List[str], List[str]]:
                 print(f"警告: {filename} 提取文本过少 ({len(full_text)} 字符)，跳过。")
                 continue
             print(f"  提取文本长度: {len(full_text)} 字符")
-            chunks = semantic_chunking(full_text, embedding_model, 
-                                       max_chunk_chars=CHUNK_SIZE, threshold=0.65)
+            chunks = fixed_chunking(full_text, chunk_size=1500, overlap=300)
             all_chunks.extend(chunks)
             sources.extend([filename] * len(chunks))
             print(f"  -> 语义分块: {len(chunks)} 个块")
@@ -148,6 +163,13 @@ def build_rag_prompt(query: str, contexts: List[str]) -> str:
 
 def rag_answer(query: str, index: faiss.IndexFlatL2, chunks: List[str]) -> str:
     relevant = retrieve(query, index, chunks)
+    
+    # 调试输出：打印前两个检索到的块的前200字符
+    print("\n[DEBUG] 检索到的块样例:")
+    for i, ctx in enumerate(relevant[:2]):
+        print(f"  块{i+1}: {ctx[:200]}...")
+    print("-" * 40)
+    
     prompt = build_rag_prompt(query, relevant)
     response = client.chat.completions.create(
         model=CHAT_MODEL,
