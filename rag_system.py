@@ -1,31 +1,45 @@
 import os
 import re
-import time
 import numpy as np
 import faiss
 from openai import OpenAI
-from typing import List, Tuple
-import pdfplumber
+from typing import List, Tuple, Optional
 from sentence_transformers import SentenceTransformer
+from sklearn.metrics.pairwise import cosine_similarity
 
 # ========== 配置 ==========
-DEEPSEEK_API_KEY = "sk-26fba7a9de2748fea086c6c9b1f59f84"   # 请确认是你自己的 key
+DEEPSEEK_API_KEY = "sk-26fba7a9de2748fea086c6c9b1f59f84"
 PAPERS_DIR = "./papers"
-CHUNK_SIZE = 800
-OVERLAP = 100
-TOP_K = 4
+CHUNK_SIZE = 1000        # 增大到 1000 字符
+OVERLAP = 150            # 增加重叠
+TOP_K = 5
 CHAT_MODEL = "deepseek-chat"
 
-# 初始化 DeepSeek 客户端（仅用于对话生成）
+# 初始化 DeepSeek 客户端
 client = OpenAI(api_key=DEEPSEEK_API_KEY, base_url="https://api.deepseek.com/v1")
 
-# 加载本地 embedding 模型（首次会下载）
+# 加载增强版 embedding 模型
 print("加载 embedding 模型...")
-embedding_model = SentenceTransformer('all-MiniLM-L6-v2')
+# 可选：'BAAI/bge-large-en-v1.5' (英文优化) 或 'paraphrase-multilingual-MiniLM-L12-v2' (多语言)
+embedding_model = SentenceTransformer('BAAI/bge-large-en-v1.5')
 print("模型加载完成")
 
 # ========== 1. PDF 文本提取 ==========
+def extract_text_with_pymupdf(pdf_path: str) -> str:
+    """使用 pymupdf 提取文本（备用方案）"""
+    try:
+        import pymupdf
+        text = ""
+        doc = pymupdf.open(pdf_path)
+        for page in doc:
+            text += page.get_text()
+        return text
+    except ImportError:
+        return ""
+
 def extract_text_from_pdf(pdf_path: str) -> str:
+    """增强版 PDF 提取：pdfplumber + pymupdf 双引擎"""
+    import pdfplumber
     text = ""
     try:
         with pdfplumber.open(pdf_path) as pdf:
@@ -34,29 +48,50 @@ def extract_text_from_pdf(pdf_path: str) -> str:
                 if page_text:
                     text += page_text + "\n"
     except Exception as e:
-        print(f"读取 {pdf_path} 时出错: {e}")
+        print(f"pdfplumber 读取失败: {e}")
+    
+    # 如果提取失败或字符数太少，尝试 pymupdf
+    if len(text) < 500:
+        text = extract_text_with_pymupdf(pdf_path)
+    
     return text
 
-def chunk_text(text: str, chunk_size: int = CHUNK_SIZE, overlap: int = OVERLAP) -> List[str]:
-    paragraphs = re.split(r'\n\s*\n', text)
+def semantic_chunking(text: str, model, max_chunk_chars: int = 1000, threshold: float = 0.65) -> List[str]:
+    """语义感知分块"""
+    if len(text) < 200:
+        return [text]
+    
+    # 1. 分句
+    sentences = re.split(r'[.!?;:\n]\s+', text)
+    sentences = [s.strip() for s in sentences if len(s.strip()) > 30]
+    
+    if len(sentences) <= 1:
+        return [text]
+    
+    # 2. 批量计算 embedding
+    sent_embs = model.encode(sentences)
+    
+    # 3. 语义分块
     chunks = []
-    current_chunk = ""
-    for para in paragraphs:
-        para = para.strip()
-        if not para:
-            continue
-        if len(current_chunk) + len(para) + 1 <= chunk_size:
-            if current_chunk:
-                current_chunk += "\n\n" + para
-            else:
-                current_chunk = para
+    current_chunk = [sentences[0]]
+    current_chars = len(sentences[0])
+    
+    for i in range(1, len(sentences)):
+        chunk_emb = np.mean([sent_embs[j] for j in range(len(current_chunk))], axis=0)
+        sent_emb = sent_embs[i]
+        sim = cosine_similarity([chunk_emb], [sent_emb])[0][0]
+        
+        if sim < threshold or current_chars + len(sentences[i]) > max_chunk_chars:
+            chunks.append(' '.join(current_chunk))
+            current_chunk = [sentences[i]]
+            current_chars = len(sentences[i])
         else:
-            if current_chunk:
-                chunks.append(current_chunk)
-            overlap_text = current_chunk[-overlap:] if len(current_chunk) > overlap else current_chunk
-            current_chunk = overlap_text + "\n\n" + para if overlap_text else para
+            current_chunk.append(sentences[i])
+            current_chars += len(sentences[i])
+    
     if current_chunk:
-        chunks.append(current_chunk)
+        chunks.append(' '.join(current_chunk))
+    
     return chunks
 
 def load_and_chunk_papers(papers_dir: str) -> Tuple[List[str], List[str]]:
@@ -67,19 +102,20 @@ def load_and_chunk_papers(papers_dir: str) -> Tuple[List[str], List[str]]:
             path = os.path.join(papers_dir, filename)
             print(f"正在处理: {filename}")
             full_text = extract_text_from_pdf(path)
-            if not full_text:
-                print(f"警告: {filename} 未提取到文本，跳过。")
+            if not full_text or len(full_text) < 200:
+                print(f"警告: {filename} 提取文本过少 ({len(full_text)} 字符)，跳过。")
                 continue
-            chunks = chunk_text(full_text)
+            print(f"  提取文本长度: {len(full_text)} 字符")
+            chunks = semantic_chunking(full_text, embedding_model, 
+                                       max_chunk_chars=CHUNK_SIZE, threshold=0.65)
             all_chunks.extend(chunks)
             sources.extend([filename] * len(chunks))
-            print(f"  -> 提取了 {len(chunks)} 个文本块 (总字符: {len(full_text)})")
+            print(f"  -> 语义分块: {len(chunks)} 个块")
     return all_chunks, sources
 
-# ========== 2. 向量数据库构建（使用本地 embedding）==========
+# ========== 2. 向量数据库构建 ==========
 def get_embeddings(texts: List[str]) -> np.ndarray:
-    """使用本地 sentence-transformers 模型生成向量"""
-    embeddings = embedding_model.encode(texts, show_progress_bar=True)
+    embeddings = embedding_model.encode(texts, show_progress_bar=True, batch_size=32)
     return np.array(embeddings).astype('float32')
 
 def build_vector_index(chunks: List[str]) -> faiss.IndexFlatL2:
@@ -99,7 +135,7 @@ def retrieve(query: str, index: faiss.IndexFlatL2, chunks: List[str], top_k: int
 
 def build_rag_prompt(query: str, contexts: List[str]) -> str:
     context_str = "\n\n---\n\n".join(contexts)
-    return f"""请严格基于以下提供的论文片段回答问题。如果片段中没有相关信息，请明确说“文档中未提及”。不要编造信息。
+    return f"""请严格基于以下提供的论文片段回答问题。如果片段中没有相关信息，请明确说"文档中未提及"。不要编造信息。
 
 === 参考文档 ===
 {context_str}
@@ -136,7 +172,7 @@ if __name__ == "__main__":
         exit(1)
 
     print("="*60)
-    print("Step 1: 加载PDF并分块")
+    print("Step 1: 加载PDF并语义分块")
     print("="*60)
     chunks, sources = load_and_chunk_papers(PAPERS_DIR)
     if len(chunks) == 0:
@@ -150,18 +186,18 @@ if __name__ == "__main__":
     index, _ = build_vector_index(chunks)
 
     test_questions = [
-        "根据这五篇论文，多巴胺在决策过程中主要影响了哪些方面？请结合具体论文内容说明。",
-        "论文中提到，精神疾病（如精神分裂症、抑郁症）患者的风险决策存在哪些神经机制异常？",
-        "什么是“effort-based decision-making”？论文中介绍了哪些实验范式来衡量个体对努力的敏感性？",
-        "感知决策（perceptual decision-making）中的试次间变异性（trial-to-trial variability）具有什么样的时间结构？为什么这种结构很重要？",
-        "综合这些论文，你认为决策的神经机制更支持“中央执行器”模型还是“分布式异层级”模型？请给出理由。"
+        "根据这五篇论文，多巴胺在决策过程中主要影响了哪些方面？",
+        "论文中提到，精神分裂症和抑郁症患者在风险决策中存在哪些神经机制异常？",
+        "什么是 effort-based decision-making？论文中介绍了哪些实验范式？",
+        "感知决策中的 trial-to-trial variability 具有什么样的时间结构？",
+        "决策的神经机制更支持中央执行器模型还是分布式异层级模型？"
     ]
 
     print("\n" + "="*60)
-    print("Step 3: RAG 系统测试（共5个问题）")
+    print("Step 3: RAG 系统测试")
     print("="*60)
 
-    results = []  # 存储每个问题的结果
+    results = []
 
     for i, q in enumerate(test_questions, 1):
         print(f"\n问题 {i}: {q}")
@@ -174,18 +210,16 @@ if __name__ == "__main__":
         print("="*60)
         results.append((q, rag_res, direct_res))
 
-    # 保存结果到 Markdown 文件
-    output_file = "rag_results.md"
+    # 保存结果
+    output_file = "rag_results_optimized.md"
     with open(output_file, "w", encoding="utf-8") as f:
-        f.write("# RAG 系统测试结果\n\n")
-        f.write(f"**测试时间**: {time.strftime('%Y-%m-%d %H:%M:%S')}\n\n")
-        f.write(f"**文档数量**: 5篇PDF\n")
-        f.write(f"**文本块总数**: {len(chunks)}\n\n")
-        f.write("## 问题与回答\n\n")
+        f.write("# RAG 系统优化版测试结果\n\n")
+        f.write(f"共 {len(test_questions)} 个问题\n")
+        f.write(f"文本块总数: {len(chunks)}\n\n")
         for i, (q, rag_ans, direct_ans) in enumerate(results, 1):
-            f.write(f"### 问题 {i}\n\n")
+            f.write(f"## 问题 {i}\n\n")
             f.write(f"**问题**: {q}\n\n")
-            f.write(f"#### RAG 回答\n\n{rag_ans}\n\n")
-            f.write(f"#### 纯 LLM 回答\n\n{direct_ans}\n\n")
+            f.write(f"### RAG 回答\n\n{rag_ans}\n\n")
+            f.write(f"### 纯 LLM 回答\n\n{direct_ans}\n\n")
             f.write("---\n\n")
     print(f"\n结果已保存到 {output_file}")
